@@ -1,0 +1,24 @@
+name = "storytune"
+main = "src/worker.js"
+compatibility_date = "2025-05-05"
+workers_dev = true
+
+# Audio bytes are re-served from the worker (the raw YouTube CDN url is bound
+# to the IP that resolved it), so the worker needs a generous memory limit.
+[limits]
+memory_limit_mb = 128
+
+[observability]
+enabled = false
+
+# The demo page is imported as text so it can be served from the same origin.
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+
+# Custom domain for the Insta app. Cloudflare creates the DNS record and the
+# TLS certificate for it. Comment this block out to serve on
+# storytune.<workers-subdomain>.workers.dev only.
+[[routes]]
+pattern = "music.gemi.name.ng"
+custom_domain = true
