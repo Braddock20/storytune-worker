@@ -24,6 +24,7 @@
  */
 
 import demoHtml from "./demo.html";
+import openapiText from "./openapi.json";
 
 const IT_KEY = {
   music: "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30",
@@ -1073,6 +1074,19 @@ async function handle(request, env, ctx) {
     if (path === "/demo" || path === "/demo/index.html") {
       return new Response(demoHtml, {
         headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=300" }
+      });
+    }
+
+    if (path === "/openapi.json") {
+      let spec;
+      try {
+        spec = JSON.parse(openapiText);
+        spec.servers = [{ url: origin, description: "this deployment" }];
+      } catch (e) {
+        spec = { openapi: "3.1.0", info: { title: "storytune", version: "1.0.0" } };
+      }
+      return new Response(JSON.stringify(spec, null, 2), {
+        headers: { "Content-Type": "application/json; charset=utf-8", ...CORS }
       });
     }
 

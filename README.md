@@ -185,6 +185,27 @@ npx wrangler secret put RESOLVER_BASE
 
 ---
 
+## Service contract
+
+`GET /openapi.json` returns the OpenAPI 3.1 description of every endpoint, so the
+app side can generate a client or be wired up by tooling.
+
+There is also a dependency-free client module:
+
+```js
+import { StoryTune } from "./client/storytune.js";
+
+const music = new StoryTune();
+const { results } = await music.search("daft punk");
+const song = await music.song(results[0].videoId);
+
+song.audio.streamUrl;                       // ready for <audio> or expo-av
+music.planClip(song, 20, 30);               // where a 20 s clip fits in the window
+```
+
+The client falls back to the workers.dev mirror if the custom domain cannot be
+resolved, so a DNS hiccup does not break the feature.
+
 ## Using it from the app
 
 ```js
@@ -245,7 +266,9 @@ npm run deploy
 ```
 src/worker.js        the whole API
 src/demo.html        a small demo page, served at /demo
-scripts/deploy.sh    REST API deploy (no wrangler needed)
+src/openapi.json     the OpenAPI 3.1 contract, served at /openapi.json
+client/storytune.js  dependency-free client module for the app
+scripts/deploy.sh    one command deploy
 wrangler.toml        worker + custom domain
 ```
 

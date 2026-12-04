@@ -14,7 +14,7 @@ enabled = false
 # The demo page is imported as text so it can be served from the same origin.
 [[rules]]
 type = "Text"
-globs = ["**/*.html"]
+globs = ["**/*.html", "**/openapi.json"]
 
 # Custom domain for the Insta app. Cloudflare creates the DNS record and the
 # TLS certificate for it. Comment this block out to serve on
