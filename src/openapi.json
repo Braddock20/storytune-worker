@@ -220,10 +220,11 @@
             "schema": {
               "type": "string",
               "enum": [
+                "auto",
                 "high",
                 "low"
               ],
-              "default": "high"
+              "default": "auto"
             }
           }
         ],
@@ -300,7 +301,7 @@
           "playback"
         ],
         "summary": "The audio bytes, proxied, with HTTP Range support",
-        "description": "Audio is always proxied: a raw YouTube media url is bound to the IP that resolved it and cannot be fetched by a phone. The worker re-serves the bytes and adds CORS plus Range support. From a Cloudflare egress address YouTube only serves the first ~1 MB of a stream, so the response carries X-Audio-Total (real length), X-Audio-Window (served length) and X-Audio-Truncated.",
+        "description": "The audio, proxied through the service with HTTP Range support. From a Cloudflare egress address YouTube playback CDN serves roughly the first megabyte and may refuse the stream outright; a signed-in YouTube cookie (YT_COOKIE) lifts both limits. For the whole track without any proxy use /api/recipe/{videoId}.",
         "parameters": [
           {
             "name": "videoId",
@@ -328,10 +329,11 @@
             "schema": {
               "type": "string",
               "enum": [
+                "auto",
                 "high",
                 "low"
               ],
-              "default": "high"
+              "default": "auto"
             }
           }
         ],
@@ -430,6 +432,99 @@
           }
         }
       }
+    },
+    "/api/recipe/{videoId}": {
+      "get": {
+        "tags": [
+          "playback"
+        ],
+        "summary": "Resolve recipe - the request a client replays from its own address",
+        "description": "The service does not ship bytes here. It returns the exact InnerTube request that produces a signed audio url. The client replays it from its own address, so the url comes back signed for that address and can be fetched and decoded there. A browser page cannot make that call (InnerTube sends no CORS headers); React Native, Electron and server-side clients can.",
+        "parameters": [
+          {
+            "name": "videoId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The recipe",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "videoId": {
+                      "type": "string"
+                    },
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "method": {
+                      "type": "string"
+                    },
+                    "headers": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    },
+                    "body": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "pick": {
+                      "type": "string"
+                    },
+                    "notes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diagnose": {
+      "get": {
+        "tags": [
+          "debug"
+        ],
+        "summary": "Resolver and CDN report for this worker",
+        "parameters": [
+          {
+            "name": "videoId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Diagnostics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -523,6 +618,14 @@
               "null"
             ]
           },
+          "windowBytes": {
+            "type": "integer",
+            "description": "Bytes of the track the service can serve"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the track is longer than the served window"
+          },
           "expiresAt": {
             "type": [
               "integer",
@@ -531,6 +634,17 @@
           },
           "resolver": {
             "type": "string"
+          },
+          "embedUrl": {
+            "type": "string",
+            "description": "Official YouTube player url - the whole track plays in-app and no bytes pass through this service"
+          },
+          "directUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Raw YouTube CDN url - signed for the resolver address and unreadable cross-origin, so it is diagnostic only"
           }
         }
       }

@@ -25,6 +25,7 @@
 
 import demoHtml from "./demo.html";
 import openapiText from "./openapi.json";
+import { runDiagnose } from "./diagnose.js";
 
 const IT_KEY = {
   music: "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30",
@@ -37,6 +38,16 @@ const MUSIC_CLIENT_VERSIONS = ["1.20261130.07.00", "1.20260915.07.00", "1.202601
 
 const DESKTOP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/**
+ * The User-Agent used for every outbound request (player API and CDN).
+ *
+ * Measured: the ANDROID client context sent with the Android app UA is bot
+ * checked from a Cloudflare egress address, while the identical body sent
+ * with a desktop Chrome UA is answered with plain audio urls. The bot check
+ * looks at the UA/TLS fingerprint pair, not at the client name.
+ */
+const PLAY_UA = DESKTOP_UA;
 
 /**
  * InnerTube player clients, in the order we try them.
@@ -243,7 +254,12 @@ async function throttlePlayer() {
 async function innertube(host, path, key, body, client, env) {
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": client.userAgent,
+    // YouTube's bot check keys on the User-Agent/TLS pair, not on the client
+    // name in the body: a datacenter TLS handshake wearing the Android app UA
+    // is flagged ("Sign in to confirm you're not a bot"), while the same
+    // client context sent with a desktop Chrome UA is answered - and the
+    // ANDROID client is what returns plain, unciphered audio urls.
+    "User-Agent": PLAY_UA,
     "X-Goog-Api-Format-Version": "2",
     "X-YouTube-Client-Name": client.cnum,
     "X-YouTube-Client-Version": client.clientVersion,
@@ -667,6 +683,58 @@ async function trending(env) {
   return { results: fallback.results, browseId: "fallback-search" };
 }
 
+/**
+ * Build a resolve recipe.
+ *
+ * This is the "hand the app a link" path done properly: instead of shipping
+ * bytes, the service hands over the exact request that produces a signed
+ * audio url. The client replays it from its OWN address, so the url it gets
+ * back is signed for that address and can be fetched and decoded there.
+ *
+ * The raw YouTube CDN url cannot simply be passed on: it carries the
+ * resolver's address (the "ip=" parameter) and the playback CDN refuses it
+ * for anyone else, and browsers cannot read it cross-origin either.
+ */
+function buildRecipe(videoId) {
+  const client = PLAYER_CLIENTS[0];
+  return {
+    ok: true,
+    videoId: videoId,
+    endpoint: "https://www.youtube.com/youtubei/v1/player?key=" + IT_KEY.web,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": PLAY_UA,
+      "X-Goog-Api-Format-Version": "2",
+      "X-YouTube-Client-Name": client.cnum,
+      "X-YouTube-Client-Version": client.clientVersion,
+      Origin: "https://www.youtube.com",
+      Referer: "https://www.youtube.com/"
+    },
+    body: {
+      context: {
+        client: {
+          clientName: client.clientName,
+          clientVersion: client.clientVersion,
+          hl: "en",
+          gl: "US",
+          androidSdkVersion: client.context.androidSdkVersion
+        }
+      },
+      videoId: videoId,
+      contentCheckOk: true,
+      racyCheckOk: true
+    },
+    pick:
+      "streamingData.adaptiveFormats -> the first entry whose mimeType starts with audio/ and whose url is a plain string (not signatureCipher)",
+    notes: [
+      "The url you get back is signed for the address that asked for it, so fetch it from that same address.",
+      "A browser page cannot call this cross-origin: InnerTube sends no CORS headers. Native apps and server-side clients can.",
+      "This worker can also do it for you: GET /api/audio/" + videoId + " returns the bytes, range-requestable."
+    ]
+  };
+}
+
 /* ------------------------------------------------------ audio resolution */
 
 /** Per-isolate memo so repeat requests do not re-hit the player endpoint. */
@@ -693,8 +761,12 @@ function memoGet(key) {
  * iOS Safari cannot play Opus/WebM, so mp4/AAC is the default even though the
  * ANDROID client tends to offer a higher bitrate webm stream.
  *
- * quality=low picks the smallest stream instead, which stretches the served
- * window further (a Cloudflare egress address only gets ~1 MB from YouTube).
+ * quality:
+ *   auto  - the highest bitrate stream that fits ENTIRELY in the window, so
+ *           the whole track is playable; if nothing fits, the smallest stream
+ *           is used because that stretches the window furthest (~3 minutes).
+ *   high  - the highest bitrate stream, best audio, shortest window.
+ *   low   - the smallest stream, longest window.
  */
 function pickBestFormat(formats, prefer, quality) {
   const audio = formats.filter(function (f) {
@@ -702,29 +774,53 @@ function pickBestFormat(formats, prefer, quality) {
   });
   if (!audio.length) return null;
 
+  const sizeOf = function (f) {
+    const n = Number(f.contentLength || 0);
+    return n > 0 ? n : null;
+  };
+  const want = prefer === "webm" ? "webm" : "mp4";
+  const inFamily = audio.filter(function (f) {
+    return f.mimeType.indexOf(want) >= 0;
+  });
+  const pool = inFamily.length ? inFamily : audio;
+
   if (quality === "low") {
-    audio.sort(function (a, b) {
-      const la = Number(a.contentLength || 0) || Number.MAX_SAFE_INTEGER;
-      const lb = Number(b.contentLength || 0) || Number.MAX_SAFE_INTEGER;
+    pool.sort(function (a, b) {
+      const la = sizeOf(a) || Number.MAX_SAFE_INTEGER;
+      const lb = sizeOf(b) || Number.MAX_SAFE_INTEGER;
       if (la !== lb) return la - lb;
       return (a.bitrate || 0) - (b.bitrate || 0);
     });
-    return audio[0];
+    return pool[0];
+  }
+
+  if (quality === "auto") {
+    const fitting = pool.filter(function (f) {
+      const size = sizeOf(f);
+      return size !== null && size <= MAX_WINDOW;
+    });
+    if (fitting.length) {
+      fitting.sort(function (a, b) {
+        return (b.bitrate || 0) - (a.bitrate || 0);
+      });
+      return fitting[0];
+    }
+    pool.sort(function (a, b) {
+      const la = sizeOf(a) || Number.MAX_SAFE_INTEGER;
+      const lb = sizeOf(b) || Number.MAX_SAFE_INTEGER;
+      if (la !== lb) return la - lb;
+      return (a.bitrate || 0) - (b.bitrate || 0);
+    });
+    return pool[0];
   }
 
   const rank = { AUDIO_QUALITY_MEDIUM: 2, AUDIO_QUALITY_LOW: 1 };
-  const want = prefer === "webm" ? "webm" : "mp4";
-  const mimeScore = function (f) {
-    return f.mimeType.indexOf(want) >= 0 ? 2 : 0;
-  };
-  audio.sort(function (a, b) {
-    const m = mimeScore(b) - mimeScore(a);
-    if (m) return m;
+  pool.sort(function (a, b) {
     const q = (rank[b.audioQuality] || 0) - (rank[a.audioQuality] || 0);
     if (q) return q;
     return (b.bitrate || 0) - (a.bitrate || 0);
   });
-  return audio[0];
+  return pool[0];
 }
 
 /**
@@ -734,7 +830,7 @@ function pickBestFormat(formats, prefer, quality) {
 async function resolveAudio(videoId, env, opts) {
   const wantAll = Boolean(opts && opts.all);
   const prefer = (opts && opts.format) || "mp4";
-  const quality = (opts && opts.quality) || "high";
+  const quality = (opts && opts.quality) || "auto";
   const memoKey = "resolve:" + videoId + ":" + prefer + ":" + quality;
 
   const cached = opts && opts.fresh ? null : memoGet(memoKey);
@@ -752,12 +848,16 @@ async function resolveAudio(videoId, env, opts) {
   if (opts && opts.only) {
     for (const c of PLAYER_CLIENTS) if (c.name === opts.only) order.push(c);
   } else {
-    // Two rounds of the two clients that YouTube answers, then the rest.
-    for (let i = 0; i < 2; i += 1) {
+    // ANDROID and IOS are the only clients YouTube answers; the others were
+    // measured to always fail, so the budget goes into retries instead.
+    // The bot check is intermittent (roughly 60% of calls succeed), so six
+    // attempts with a growing pause cover it almost completely.
+    const maxAttempts = (opts && opts.maxAttempts) || 6;
+    for (let i = 0; i < 3; i += 1) {
       order.push(PLAYER_CLIENTS[0]);
       order.push(PLAYER_CLIENTS[1]);
     }
-    for (let i = 3; i < PLAYER_CLIENTS.length; i += 1) order.push(PLAYER_CLIENTS[i]);
+    order.length = Math.min(order.length, maxAttempts);
   }
 
   for (let index = 0; index < order.length; index += 1) {
@@ -815,7 +915,7 @@ async function resolveAudio(videoId, env, opts) {
         ok: true,
         client: client.name,
         url: best.url,
-        userAgent: client.userAgent,
+        userAgent: PLAY_UA,
         mimeType: best.mimeType,
         bitrate: best.bitrate || null,
         quality: best.audioQuality || null,
@@ -831,7 +931,11 @@ async function resolveAudio(videoId, env, opts) {
       if (!(opts && opts.fresh)) await cachePutJson(resolveCacheKey, resolved, 5 * 3600);
       return resolved;
     }
-    if (index + 1 < order.length) await sleep(150);
+    if (index + 1 < order.length) {
+      // Back off between attempts so a rate limited address gets a fresh slot.
+      const pause = Math.min(2400, 300 * Math.pow(2, Math.floor(index / 2)));
+      await sleep(pause);
+    }
   }
 
   const external = await resolveExternal(videoId, env);
@@ -842,9 +946,16 @@ async function resolveAudio(videoId, env, opts) {
     return external;
   }
 
-  const allBlocked = attempts.every(function (a) {
-    return a.status === "LOGIN_REQUIRED" || a.status === "UNPLAYABLE";
+  // A transient HTTP failure on one client must not hide the real verdict:
+  // if every client that actually answered was bot checked, that is the story.
+  const answered = attempts.filter(function (a) {
+    return a.status !== "ERROR";
   });
+  const allBlocked =
+    answered.length > 0 &&
+    answered.every(function (a) {
+      return a.status === "LOGIN_REQUIRED" || a.status === "UNPLAYABLE";
+    });
   return {
     ok: false,
     code: allBlocked ? "BOT_CHECK" : "NO_AUDIO",
@@ -901,9 +1012,11 @@ async function resolveExternal(videoId, env) {
 
 /* --------------------------------------------------------- audio proxying */
 
-const CACHE_PREFIX = "https://storytune.internal/audio/";
-const RESOLVE_CACHE_PREFIX = "https://storytune.internal/resolve/";
-const META_CACHE_PREFIX = "https://storytune.internal/meta/";
+// v2: the v1 entries were signed under the bot-checked Android user-agent
+// and the CDN rejected them, so both caches start clean.
+const CACHE_PREFIX = "https://storytune.internal/v2/audio/";
+const RESOLVE_CACHE_PREFIX = "https://storytune.internal/v2/resolve/";
+const META_CACHE_PREFIX = "https://storytune.internal/v2/meta/";
 
 function windowKey(videoId, prefer, quality) {
   return CACHE_PREFIX + videoId + ":" + prefer + ":" + quality;
@@ -933,8 +1046,39 @@ async function putCachedWindow(videoId, prefer, quality, response) {
  * hands out the first ~1 MB to a Cloudflare egress address, so the worker
  * caches that window and serves it, reporting the real length alongside.
  */
+async function fetchUpstreamWindow(resolved, env) {
+  const headers = {
+    "User-Agent": PLAY_UA,
+    Accept: "*/*",
+    Range: "bytes=0-" + (MAX_WINDOW - 1),
+    Origin: "https://music.youtube.com",
+    Referer: "https://music.youtube.com/"
+  };
+  // A signed-in YouTube session is the known cure for the CDN refusing
+  // datacenter egress addresses, so pass the cookie on when one is set.
+  if (env && env.YT_COOKIE) headers.Cookie = env.YT_COOKIE;
+  try {
+    return await fetch(resolved.url, { headers: headers });
+  } catch (err) {
+    // The CDN drops the connection outright for blocked egress addresses.
+    return { ok: false, status: 0, networkError: String((err && err.message) || err).slice(0, 90) };
+  }
+}
+
+/**
+ * Stream audio through the worker with Range support.
+ *
+ * The upstream googlevideo url is bound to the worker IP, so the bytes have to
+ * be re-served from here for a phone to be able to play them. YouTube only
+ * hands out the first ~1 MB of a stream to a Cloudflare egress address, so the
+ * worker caches that window and serves it, reporting the real length alongside.
+ *
+ * A 403 from the CDN is not "no audio": the googlevideo url is signed for the
+ * egress address that resolved it and it goes stale quickly. The worker then
+ * resolves again (fresh, so a new signature is issued) and retries.
+ */
 async function proxyAudio(request, videoId, env, ctx, prefer, quality) {
-  const resolved = await resolveAudio(videoId, env, { format: prefer, quality: quality });
+  let resolved = await resolveAudio(videoId, env, { format: prefer, quality: quality });
   if (!resolved.ok) {
     return fail(
       resolved.code || "NO_AUDIO",
@@ -946,20 +1090,48 @@ async function proxyAudio(request, videoId, env, ctx, prefer, quality) {
 
   let cached = await getCachedWindow(videoId, prefer, quality);
   if (!cached) {
-    const upstream = await fetch(resolved.url, {
-      headers: {
-        "User-Agent": resolved.userAgent || DESKTOP_UA,
-        Accept: "*/*",
-        Range: "bytes=0-" + (MAX_WINDOW - 1),
-        Origin: "https://music.youtube.com",
-        Referer: "https://music.youtube.com/"
+    let upstream = null;
+    let lastStatus = 0;
+    let tries = 0;
+    while (tries < 3) {
+      tries += 1;
+      upstream = await fetchUpstreamWindow(resolved, env);
+      if (upstream.ok) break;
+      lastStatus = upstream.status;
+      if (upstream.networkError) lastStatus = 0;
+      try {
+        if (!upstream.networkError) await upstream.arrayBuffer();
+      } catch (e) {
+        /* drain the error body so the socket is released */
       }
-    });
-    if (!upstream.ok) {
-      return fail("UPSTREAM_" + upstream.status, "upstream audio request failed", 502, {
-        videoId: videoId,
-        resolver: resolved.client
+      if (lastStatus !== 0 && lastStatus !== 403 && lastStatus !== 410) break;
+      const fresh = await resolveAudio(videoId, env, {
+        fresh: true,
+        format: prefer,
+        quality: quality,
+        only: tries === 1 ? "IOS" : "ANDROID",
+        maxAttempts: 2
       });
+      if (!fresh.ok) break;
+      resolved = fresh;
+      await sleep(250 * tries);
+    }
+    if (!upstream || !upstream.ok) {
+      return fail(
+        lastStatus ? "UPSTREAM_" + lastStatus : "UPSTREAM_BLOCKED",
+        lastStatus
+          ? "the YouTube CDN refused the audio stream"
+          : "the YouTube CDN dropped the connection to this worker's address",
+        502,
+        {
+          videoId: videoId,
+          resolver: resolved.client,
+          tries: tries,
+          hint:
+            "Cloudflare egress addresses are refused by the YouTube playback CDN. " +
+            "Set a YT_COOKIE secret, or let the app pull the stream from the user's own address."
+        }
+      );
     }
     const buffer = await upstream.arrayBuffer();
     const contentRange = upstream.headers.get("content-range") || "";
@@ -1029,7 +1201,8 @@ function originOf(request, env) {
 
 function readOptions(url) {
   const prefer = url.searchParams.get("format") === "webm" ? "webm" : "mp4";
-  const quality = url.searchParams.get("quality") === "low" ? "low" : "high";
+  const raw = url.searchParams.get("quality");
+  const quality = raw === "high" || raw === "low" || raw === "auto" ? raw : "auto";
   return { prefer: prefer, quality: quality };
 }
 
@@ -1059,6 +1232,8 @@ async function handle(request, env, ctx) {
           song: origin + "/api/song/{videoId}",
           audio: origin + "/api/audio/{videoId}",
           resolve: origin + "/api/resolve/{videoId}",
+          recipe: origin + "/api/recipe/{videoId}",
+          diagnose: origin + "/api/diagnose?videoId={videoId}",
           health: origin + "/health",
           demo: origin + "/demo"
         },
@@ -1148,7 +1323,7 @@ async function handle(request, env, ctx) {
       }
       const lengthMs = resolved.ok ? resolved.approxDurationMs : null;
       const lengthSeconds = lengthMs ? Math.round(lengthMs / 1000) : meta ? meta.durationSeconds : null;
-      const query = opts.prefer === "webm" ? "?format=webm" : opts.quality === "low" ? "?quality=low" : "";
+      const query = opts.prefer === "webm" ? "?format=webm" : opts.quality !== "auto" ? "?quality=" + opts.quality : "";
       return json({
         ok: true,
         id: videoId,
@@ -1163,11 +1338,24 @@ async function handle(request, env, ctx) {
         audio: resolved.ok
           ? {
               streamUrl: origin + "/api/audio/" + videoId + query,
+              // The official player plays the whole track in-app and moves no
+              // bytes through this worker - useful as a preview.
+              embedUrl: "https://www.youtube.com/embed/" + videoId + "?playsinline=1",
+              // The raw CDN url. Signed for the worker egress address and
+              // cross-origin unreadable from a browser, so it is diagnostic
+              // only - the app must use streamUrl.
+              directUrl: resolved.url || null,
               mimeType: resolved.mimeType,
               bitrate: resolved.bitrate,
               quality: resolved.quality,
               durationMs: resolved.approxDurationMs,
               bytes: resolved.contentLength ? Number(resolved.contentLength) : null,
+              windowBytes: resolved.contentLength
+                ? Math.min(Number(resolved.contentLength), MAX_WINDOW)
+                : MAX_WINDOW,
+              truncated: resolved.contentLength
+                ? Number(resolved.contentLength) > MAX_WINDOW
+                : false,
               expiresAt: resolved.expiresAt,
               resolver: resolved.client
             }
@@ -1180,6 +1368,23 @@ async function handle(request, env, ctx) {
     if (audioMatch) {
       const opts = readOptions(url);
       return proxyAudio(request, audioMatch[1], env, ctx, opts.prefer, opts.quality);
+    }
+
+    if (path === "/api/diagnose") {
+      const id = url.searchParams.get("videoId") || "QyYr9mEpOQE";
+      return json(
+        await runDiagnose(env, {
+          videoId: id,
+          resolveAudio: resolveAudio,
+          PLAYER_CLIENTS: PLAYER_CLIENTS,
+          PLAY_UA: PLAY_UA
+        })
+      );
+    }
+
+    const recipeMatch = path.match(/^\/api\/recipe\/([\w-]{6,20})$/);
+    if (recipeMatch) {
+      return json(buildRecipe(recipeMatch[1]));
     }
 
     const resolveMatch = path.match(/^\/api\/resolve\/([\w-]{6,20})$/);

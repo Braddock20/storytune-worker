@@ -22,7 +22,7 @@ export class StoryTune {
     this.mirrors = (options.mirrors || [DEFAULT_MIRROR]).filter(Boolean);
     this.fetchImpl = options.fetch || (typeof fetch !== "undefined" ? fetch.bind(globalThis) : null);
     this.format = options.format || "mp4";
-    this.quality = options.quality || "high";
+    this.quality = options.quality || "auto";
   }
 
   buildUrl(base, path, params) {
@@ -117,6 +117,119 @@ export class StoryTune {
   }
 
   /**
+   * The official YouTube player url for a track.
+   *
+   * Use it for preview/listening: the whole track plays inside the app and
+   * not a single audio byte travels through this service.
+   */
+  embedUrl(videoId) {
+    return "https://www.youtube.com/embed/" + encodeURIComponent(videoId) + "?playsinline=1";
+  }
+
+  /**
+   * The resolve recipe: the exact request that produces a signed audio url.
+   *
+   * The service hands this over instead of shipping bytes when the caller
+   * wants to pull the audio itself.
+   */
+  recipe(videoId) {
+    return this.request("/api/recipe/" + encodeURIComponent(videoId), {});
+  }
+
+  /**
+   * Resolve a track from THIS device's address.
+   *
+   * The url YouTube hands back is signed for the address that asked for it,
+   * so fetching it here works - and it is the whole track, with no 1 MB
+   * window. A browser page cannot do this (InnerTube sends no CORS headers);
+   * in React Native, Node or any server-side client it works.
+   *
+   * Returns { ok: true, url, mimeType, bitrate, contentLength, itag } or
+   * { ok: false, reason } when the platform blocks the cross-origin call.
+   */
+  async resolveDirect(videoId) {
+    const recipe = await this.recipe(videoId);
+    let payload;
+    try {
+      const res = await this.fetchImpl(recipe.endpoint, {
+        method: recipe.method || "POST",
+        headers: recipe.headers,
+        body: JSON.stringify(recipe.body)
+      });
+      if (!res.ok) {
+        return { ok: false, reason: "player endpoint answered " + res.status, status: res.status };
+      }
+      payload = await res.json();
+    } catch (err) {
+      return {
+        ok: false,
+        reason:
+          "the player endpoint is not reachable from this platform (" +
+          String(err.message || err).slice(0, 80) +
+          ") - a browser page is blocked by CORS, use the proxied url instead"
+      };
+    }
+
+    const status = payload && payload.playabilityStatus && payload.playabilityStatus.status;
+    if (status && status !== "OK") {
+      return {
+        ok: false,
+        reason: (payload.playabilityStatus.reason || status) + "",
+        status: status
+      };
+    }
+
+    const formats =
+      (payload && payload.streamingData && payload.streamingData.adaptiveFormats) || [];
+    const audio = formats.filter(function (f) {
+      return typeof (f && f.mimeType) === "string" && f.mimeType.indexOf("audio/") === 0;
+    });
+    const plain = audio.filter(function (f) {
+      return typeof f.url === "string" && f.url.length > 0;
+    });
+    if (!plain.length) {
+      return { ok: false, reason: "no plain audio url in the player response" };
+    }
+    plain.sort(function (a, b) {
+      return (b.bitrate || 0) - (a.bitrate || 0);
+    });
+    const best = plain[0];
+    return {
+      ok: true,
+      url: best.url,
+      itag: best.itag || null,
+      mimeType: best.mimeType || null,
+      bitrate: best.bitrate || null,
+      contentLength: best.contentLength ? Number(best.contentLength) : null
+    };
+  }
+
+  /**
+   * Best available source for a track, in order of preference.
+   *
+   * 1. the track pulled straight from YouTube using this device's address
+   * 2. the service's proxied window
+   *
+   * Set { direct: false } to skip step 1.
+   */
+  async playableSource(videoId, options = {}) {
+    if (options.direct !== false) {
+      try {
+        const direct = await this.resolveDirect(videoId);
+        if (direct.ok) return Object.assign({ source: "direct" }, direct);
+      } catch (err) {
+        /* fall through to the proxy */
+      }
+    }
+    return {
+      ok: true,
+      source: "proxy",
+      url: this.audioUrl(videoId, options),
+      urls: this.audioUrls(videoId, options)
+    };
+  }
+
+  /**
    * Work out where a story clip sits inside the served audio window.
    *
    * The worker can only serve the first ~1 MB of a track (X-Audio-Window),
@@ -125,18 +238,21 @@ export class StoryTune {
    */
   planClip(song, clipSeconds = 20, startAt = 0) {
     const total = song && song.durationSeconds ? song.durationSeconds : 0;
-    const bitrate = song && song.audio && song.audio.bitrate ? song.audio.bitrate : 131000;
-    const windowBytes = song && song.audio && song.audio.window ? song.audio.window : 1048577;
+    const bitrate = song && song.audio && song.audio.bitrate ? song.audio.bitrate : 50000;
+    const windowBytes =
+      song && song.audio && song.audio.windowBytes ? song.audio.windowBytes : 1048577;
     const windowSeconds = Math.max(0, Math.floor((windowBytes * 8) / bitrate));
     const start = Math.max(0, Math.min(startAt, Math.max(0, total - 1)));
     const end = Math.min(total || start + clipSeconds, start + clipSeconds);
     const safeStart = Math.min(start, Math.max(0, windowSeconds - 1));
+    const safeEnd = Math.min(end, windowSeconds || end);
     return {
       start: safeStart,
-      end: Math.min(end, windowSeconds || end),
-      clipSeconds: Math.max(0, Math.min(end, windowSeconds || end) - safeStart),
+      end: safeEnd,
+      clipSeconds: Math.max(0, safeEnd - safeStart),
       windowSeconds: windowSeconds,
       fitsInWindow: windowSeconds >= end,
+      completeTrack: Boolean(song && song.audio && song.audio.truncated === false),
       trackSeconds: total
     };
   }
