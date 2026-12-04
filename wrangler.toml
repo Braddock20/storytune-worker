@@ -11,6 +11,11 @@ memory_limit_mb = 128
 [observability]
 enabled = false
 
+# The YouTube playback CDN refuses Cloudflare egress addresses, so the bytes
+# are served from the Render relay when the worker cannot fetch them itself.
+[vars]
+AUDIO_RELAY = "https://storytune-relay.onrender.com"
+
 # The demo page is imported as text so it can be served from the same origin.
 [[rules]]
 type = "Text"

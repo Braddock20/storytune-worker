@@ -15,6 +15,8 @@
 
 const DEFAULT_BASE = "https://music.gemi.name.ng";
 const DEFAULT_MIRROR = "https://storytune.talesapi.workers.dev";
+// The Render relay serves the bytes from an address YouTube does not refuse.
+const DEFAULT_RELAY = "https://storytune-relay.onrender.com";
 
 export class StoryTune {
   constructor(options = {}) {
@@ -23,6 +25,7 @@ export class StoryTune {
     this.fetchImpl = options.fetch || (typeof fetch !== "undefined" ? fetch.bind(globalThis) : null);
     this.format = options.format || "mp4";
     this.quality = options.quality || "auto";
+    this.relay = options.relay === false ? null : options.relay || DEFAULT_RELAY;
   }
 
   buildUrl(base, path, params) {
@@ -113,7 +116,16 @@ export class StoryTune {
     if (quality !== "high") query.push("quality=" + quality);
     const suffix = query.length ? "?" + query.join("&") : "";
     const path = "/api/audio/" + encodeURIComponent(videoId) + suffix;
-    return [this.base + path].concat(this.mirrors.map(function (m) { return m + path; }));
+    const urls = [this.base + path].concat(this.mirrors.map(function (m) { return m + path; }));
+    // The relay serves the same bytes from a Render address.
+    if (this.relay) urls.push(this.relay + "/audio/" + encodeURIComponent(videoId));
+    return urls;
+  }
+
+  /** The Render relay url for a track - the bytes come from a non-Cloudflare address. */
+  relayUrl(videoId) {
+    if (!this.relay) return null;
+    return this.relay + "/audio/" + encodeURIComponent(videoId);
   }
 
   /**
@@ -225,7 +237,8 @@ export class StoryTune {
       ok: true,
       source: "proxy",
       url: this.audioUrl(videoId, options),
-      urls: this.audioUrls(videoId, options)
+      urls: this.audioUrls(videoId, options),
+      relayUrl: this.relayUrl(videoId)
     };
   }
 

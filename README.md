@@ -10,6 +10,9 @@ API keys to rotate.
 **Live:** https://music.gemi.name.ng
 (also reachable at https://storytune.talesapi.workers.dev)
 
+**Relay (the bytes):** https://storytune-relay.onrender.com
+(repo: https://github.com/Braddock20/storytune-relay)
+
 ---
 
 ## Endpoints
@@ -20,7 +23,7 @@ API keys to rotate.
 | GET | `/api/suggest?q=` | Typeahead suggestions for the search box. |
 | GET | `/api/trending` | Chart / trending tracks. |
 | GET | `/api/song/{videoId}` | Track metadata plus every playable source. |
-| GET | `/api/audio/{videoId}` | The audio itself, proxied, with HTTP Range support. |
+| GET | `/api/audio/{videoId}` | The audio itself, proxied (worker or Render relay), with HTTP Range support. |
 | GET | `/api/recipe/{videoId}` | The request a client replays to resolve the track from **its own** address. |
 | GET | `/api/resolve/{videoId}` | Debug: how each InnerTube client answered. |
 | GET | `/api/diagnose?videoId=` | Debug: egress address, client matrix, CDN verdict. |
@@ -122,9 +125,38 @@ Response headers:
 
 | | who pulls the bytes | whole track | works in a browser |
 |---|---|---|---|
-| **proxy** (`/api/audio/:id`) | this service | only the served window | yes |
+| **proxy** (`/api/audio/:id`) | this service, or the Render relay | whole track | yes |
 | **recipe** (`/api/recipe/:id`) | the app, from the user's own address | yes | no (CORS) |
 | **embed** (`embedUrl`) | YouTube, in an iframe | yes | yes |
+
+### Where the bytes come from
+
+The playback CDN refuses Cloudflare egress addresses, so the worker cannot
+always fetch the stream itself. It falls back to the **relay**, a second small
+service on Render:
+
+- https://storytune-relay.onrender.com - `GET /audio/{videoId}`, open CORS,
+  HTTP Range support
+- repo: https://github.com/Braddock20/storytune-relay
+- the worker calls it automatically when its own fetch is refused, so the app
+  keeps using one url; `audio.relayUrl` in `/api/song/:id` points straight
+  at it
+
+Both services accept an optional `YT_COOKIE` secret - a signed-in YouTube
+cookie lifts the bot check and the playback block at the same time:
+
+```bash
+# on the worker
+npx wrangler secret put YT_COOKIE < cookies.txt
+
+# on the relay (Render dashboard -> Environment, or the Render API)
+YT_COOKIE="..."
+```
+
+Without a cookie the bot check still answers some requests from Cloudflare and
+none from Render, so `/api/audio/:id` returns 502/503 until one is set. The
+metadata endpoints (search, suggestions, trending, song detail, recipe) are not
+affected.
 
 ### Why the raw YouTube url cannot simply be handed out
 

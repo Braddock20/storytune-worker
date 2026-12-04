@@ -301,7 +301,7 @@
           "playback"
         ],
         "summary": "The audio bytes, proxied, with HTTP Range support",
-        "description": "The audio, proxied through the service with HTTP Range support. From a Cloudflare egress address YouTube playback CDN serves roughly the first megabyte and may refuse the stream outright; a signed-in YouTube cookie (YT_COOKIE) lifts both limits. For the whole track without any proxy use /api/recipe/{videoId}.",
+        "description": "The audio, proxied through the service with HTTP Range support. The worker fetches it itself and falls back to the Render relay (AUDIO_RELAY) when the YouTube playback CDN refuses the worker address. A signed-in YouTube cookie (YT_COOKIE) lifts the bot check and the playback block.",
         "parameters": [
           {
             "name": "videoId",
@@ -645,6 +645,13 @@
               "null"
             ],
             "description": "Raw YouTube CDN url - signed for the resolver address and unreadable cross-origin, so it is diagnostic only"
+          },
+          "relayUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Render relay url for the same track - the bytes come from an address YouTube does not refuse"
           }
         }
       }
@@ -679,4 +686,4 @@
       }
     }
   }
-}
+}\n

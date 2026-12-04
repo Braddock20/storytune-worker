@@ -1077,6 +1077,43 @@ async function fetchUpstreamWindow(resolved, env) {
  * egress address that resolved it and it goes stale quickly. The worker then
  * resolves again (fresh, so a new signature is issued) and retries.
  */
+/**
+ * Serve the bytes from the Render relay.
+ *
+ * The YouTube playback CDN refuses Cloudflare egress addresses, so the
+ * worker falls back to a relay that lives on Render, where the same url is
+ * accepted. The client's Range header is passed through untouched.
+ */
+async function relayAudio(request, videoId, env) {
+  if (!env.AUDIO_RELAY) return null;
+  const base = String(env.AUDIO_RELAY).replace(/\/+$/, "");
+  try {
+    const headers = {};
+    const range = request.headers.get("Range");
+    if (range) headers.Range = range;
+    const res = await fetch(base + "/audio/" + encodeURIComponent(videoId), { headers: headers });
+    if (!res.ok) {
+      await res.text().catch(function () {});
+      return null;
+    }
+    const out = {
+      "Content-Type": res.headers.get("Content-Type") || "audio/mp4",
+      "Accept-Ranges": res.headers.get("Accept-Ranges") || "bytes",
+      "Cache-Control": "public, max-age=600",
+      "X-Audio-Source": "render-relay"
+    };
+    const len = res.headers.get("Content-Length");
+    if (len) out["Content-Length"] = len;
+    const range2 = res.headers.get("Content-Range");
+    if (range2) out["Content-Range"] = range2;
+    const total = res.headers.get("X-Audio-Total");
+    if (total) out["X-Audio-Total"] = total;
+    return new Response(res.body, { status: res.status === 206 ? 206 : 200, headers: out });
+  } catch (err) {
+    return null;
+  }
+}
+
 async function proxyAudio(request, videoId, env, ctx, prefer, quality) {
   let resolved = await resolveAudio(videoId, env, { format: prefer, quality: quality });
   if (!resolved.ok) {
@@ -1117,6 +1154,8 @@ async function proxyAudio(request, videoId, env, ctx, prefer, quality) {
       await sleep(250 * tries);
     }
     if (!upstream || !upstream.ok) {
+      const relayed = await relayAudio(request, videoId, env);
+      if (relayed) return relayed;
       return fail(
         lastStatus ? "UPSTREAM_" + lastStatus : "UPSTREAM_BLOCKED",
         lastStatus
@@ -1341,6 +1380,11 @@ async function handle(request, env, ctx) {
               // The official player plays the whole track in-app and moves no
               // bytes through this worker - useful as a preview.
               embedUrl: "https://www.youtube.com/embed/" + videoId + "?playsinline=1",
+              // The Render relay serves the bytes from an address YouTube does
+              // not refuse; the worker proxies through it as a fallback.
+              relayUrl: env.AUDIO_RELAY
+                ? String(env.AUDIO_RELAY).replace(/\/+$/, "") + "/audio/" + videoId
+                : null,
               // The raw CDN url. Signed for the worker egress address and
               // cross-origin unreadable from a browser, so it is diagnostic
               // only - the app must use streamUrl.
